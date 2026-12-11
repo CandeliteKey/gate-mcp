@@ -145,7 +145,15 @@ async fn exercise(port: u16, token: &str) -> Result<()> {
         .collect::<Result<_>>()?;
     names.sort_unstable();
     ensure!(
-        names == ["call_mcp", "list_mcp_tools", "run_shell"],
+        names
+            == [
+                "call_mcp",
+                "edit",
+                "list_mcp_tools",
+                "read",
+                "run_shell",
+                "write"
+            ],
         "unexpected advertised tools"
     );
 

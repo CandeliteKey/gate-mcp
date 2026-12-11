@@ -2,6 +2,7 @@
 //! record; a reverse proxy must preserve Host, not supply a forwarded origin.
 use crate::{
     config::{Config, Trust},
+    fs_tools,
     gate::Gate,
     mcp_hub::Hub,
     oauth::OAuth,
@@ -329,7 +330,7 @@ async fn request(tools: &Tools, method: &str, mut params: Object) -> Result<Valu
         }
         "tools/list" => {
             only(&params, &[])?;
-            Ok(json!({"tools":definitions()}))
+            Ok(json!({"tools":definitions(&tools.cfg)}))
         }
         "tools/call" => {
             only(&params, &["name", "arguments"])?;
@@ -343,7 +344,7 @@ async fn request(tools: &Tools, method: &str, mut params: Object) -> Result<Valu
     }
 }
 
-fn definitions() -> Value {
+fn definitions(cfg: &Config) -> Value {
     let name = json!({"type":"string","minLength":1,"pattern":"\\S"});
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}});
     json!([
@@ -364,6 +365,24 @@ fn definitions() -> Value {
             "Call a named tool on a configured server.",
             json!({"server":name,"tool":name,"arguments":{"type":"object"}}),
             &["server", "tool"]
+        ),
+        tool(
+            "read",
+            "Read a UTF-8 text file inside the workspace with optional line offset and limit.",
+            json!({"path":name,"offset":{"type":"integer","minimum":1,"default":1},"limit":{"type":"integer","default":cfg.fs.default_read_lines.clamp(1, cfg.fs.max_read_lines),"description":format!("Line count, clamped to 1 through {}.", cfg.fs.max_read_lines)}}),
+            &["path"]
+        ),
+        tool(
+            "write",
+            "Create or overwrite a UTF-8 text file inside the workspace.",
+            json!({"path":name,"content":{"type":"string"},"createDirs":{"type":"boolean","default":true}}),
+            &["path", "content"]
+        ),
+        tool(
+            "edit",
+            "Replace exact text in an existing UTF-8 file inside the workspace.",
+            json!({"path":name,"oldText":{"type":"string","minLength":1},"newText":{"type":"string"},"replaceAll":{"type":"boolean","default":false}}),
+            &["path", "oldText", "newText"]
         )
     ])
 }
@@ -383,6 +402,36 @@ struct RunShell {
 }
 fn decode<T: DeserializeOwned>(args: Value) -> Result<T, Fault> {
     serde_json::from_value(args).map_err(|_| Params)
+}
+
+fn read_window(cfg: &Config, o: &Object) -> Result<(usize, usize), Fault> {
+    let offset = o.get("offset").map_or(Ok(1), |v| {
+        v.as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n >= 1)
+            .ok_or(Params)
+    })?;
+    let limit = match o.get("limit") {
+        None => cfg.fs.default_read_lines,
+        Some(v) => match v.as_u64() {
+            Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+            None if v.is_i64() => 1, // Negative integers clamp to one line.
+            None => return Err(Params),
+        },
+    };
+    Ok((offset, limit.clamp(1, cfg.fs.max_read_lines)))
+}
+
+fn optional_bool(o: &Object, key: &str, default: bool) -> Result<bool, Fault> {
+    o.get(key)
+        .map_or(Ok(default), |v| v.as_bool().ok_or(Params))
+}
+
+fn file_result(result: anyhow::Result<Value>) -> Value {
+    match result {
+        Ok(v) => text(v.to_string(), false),
+        Err(e) => text(e.to_string(), true),
+    }
 }
 
 async fn execute(t: &Tools, name: &str, args: Value) -> Result<Value, Fault> {
@@ -428,6 +477,37 @@ async fn execute(t: &Tools, name: &str, args: Value) -> Result<Value, Fault> {
             Ok(text(
                 serde_json::to_string(&out).map_err(|_| Tool("Cannot encode shell result"))?,
                 out.timed_out,
+            ))
+        }
+        "read" => {
+            only(o, &["path", "offset", "limit"])?;
+            let path = required_str(o, "path")?;
+            let (offset, limit) = read_window(&t.cfg, o)?;
+            Ok(file_result(
+                fs_tools::read(&t.cfg, &t.gate, path, offset, limit).await,
+            ))
+        }
+        "write" => {
+            only(o, &["path", "content", "createDirs"])?;
+            let path = required_str(o, "path")?;
+            let content = o.get("content").and_then(Value::as_str).ok_or(Params)?;
+            let create_dirs = optional_bool(o, "createDirs", true)?;
+            Ok(file_result(
+                fs_tools::write(&t.cfg, &t.gate, path, content, create_dirs).await,
+            ))
+        }
+        "edit" => {
+            only(o, &["path", "oldText", "newText", "replaceAll"])?;
+            let path = required_str(o, "path")?;
+            let old = o
+                .get("oldText")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or(Params)?;
+            let new = o.get("newText").and_then(Value::as_str).ok_or(Params)?;
+            let replace_all = optional_bool(o, "replaceAll", false)?;
+            Ok(file_result(
+                fs_tools::edit(&t.cfg, &t.gate, path, old, new, replace_all).await,
             ))
         }
         "list_mcp_tools" | "call_mcp" => {
@@ -593,7 +673,14 @@ mod tests {
             defs.iter()
                 .map(|d| d["name"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            ["run_shell", "list_mcp_tools", "call_mcp"]
+            [
+                "run_shell",
+                "list_mcp_tools",
+                "call_mcp",
+                "read",
+                "write",
+                "edit"
+            ]
         );
         assert!(
             defs.iter()
@@ -608,6 +695,34 @@ mod tests {
                 json!({"command":"echo","timeoutMs":MAX_TIMEOUT_MS+1}),
             ),
             ("run_shell", json!({"command":"echo","timeout_ms":1})),
+            ("read", json!({})),
+            ("read", json!({"path":" "})),
+            ("read", json!({"path":"file", "extra":false})),
+            ("read", json!({"path":"file","offset":0})),
+            ("read", json!({"path":"file","offset":-1})),
+            ("read", json!({"path":"file","offset":1.0})),
+            ("read", json!({"path":"file","offset":null})),
+            ("read", json!({"path":"file","limit":1.5})),
+            ("read", json!({"path":"file","limit":"1"})),
+            ("read", json!({"path":"file","limit":null})),
+            ("write", json!({"path":"file"})),
+            ("write", json!({"path":"file","content":42})),
+            (
+                "write",
+                json!({"path":"file","content":"","createDirs":null}),
+            ),
+            ("write", json!({"path":"file","content":"","extra":false})),
+            ("edit", json!({"path":"file"})),
+            ("edit", json!({"path":"file","oldText":"","newText":"x"})),
+            ("edit", json!({"path":"file","oldText":"x","newText":null})),
+            (
+                "edit",
+                json!({"path":"file","oldText":"x","newText":"","replaceAll":0}),
+            ),
+            (
+                "edit",
+                json!({"path":"file","oldText":"x","newText":"","extra":false}),
+            ),
             ("list_mcp_tools", json!({"server":null})),
             ("call_mcp", json!({"tool":"x"})),
             ("list_mcp_tools", json!({"extra":true})),
@@ -618,6 +733,68 @@ mod tests {
                 "{tool}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn filesystem_calls_apply_defaults_and_clamp_integer_limits() {
+        async fn call(t: &Tools, name: &str, arguments: Value) -> Value {
+            let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+            let reply = wire(t, msg.to_string().as_bytes()).await;
+            reply.get("result").expect("expected a tool result").clone()
+        }
+        fn output(result: Value) -> Value {
+            assert_eq!(result["isError"], false, "{result}");
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        }
+
+        let mut cfg = config();
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        cfg.workspace.root = dir.canonicalize().unwrap();
+        cfg.fs.write_trust = Trust::Auto;
+        cfg.fs.edit_trust = Trust::Auto;
+        cfg.fs.default_read_lines = 2;
+        cfg.fs.max_read_lines = 3;
+        let t = tools(cfg);
+        let path = "nested/notes.txt";
+        let content = "a b\nc d\ne f\ng h";
+        let write = call(
+            &t,
+            "write",
+            json!({"path":path,"content":content,"createDirs":false}),
+        )
+        .await;
+        assert_eq!(write["isError"], true);
+        let write = call(&t, "write", json!({"path":path,"content":content})).await;
+        assert_eq!(output(write)["created"], true);
+        let read = call(&t, "read", json!({"path":path})).await;
+        assert_eq!(output(read)["content"], "a b\nc d\n");
+        for (limit, expected) in [(json!(-7), 1), (json!(0), 1), (json!(u64::MAX), 3)] {
+            let page =
+                output(call(&t, "read", json!({"path":path,"offset":2,"limit":limit})).await);
+            assert_eq!(page["offset"], 2);
+            assert_eq!(page["returned_lines"], expected);
+        }
+        let edit = call(&t, "edit", json!({"path":path,"oldText":" ","newText":""})).await;
+        assert_eq!(edit["isError"], true);
+        assert!(
+            edit["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("matched 4 times")
+        );
+        let edit = call(
+            &t,
+            "edit",
+            json!({"path":path,"oldText":" ","newText":"","replaceAll":true}),
+        )
+        .await;
+        assert_eq!(output(edit)["replacements"], 4);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(path)).unwrap(),
+            "ab\ncd\nef\ngh"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

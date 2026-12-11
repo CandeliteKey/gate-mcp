@@ -19,6 +19,7 @@ pub enum Trust {
 pub struct Config {
     pub server: Server,
     pub workspace: Workspace,
+    pub fs: FsConfig,
     pub shell: ShellConfig,
     pub decision_api: DecisionConfig,
     pub mcp_servers: BTreeMap<String, Upstream>,
@@ -75,6 +76,57 @@ impl Workspace {
             "cwd outside workspace"
         );
         Ok(path)
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct FsConfig {
+    pub read_trust: Trust,
+    pub write_trust: Trust,
+    pub edit_trust: Trust,
+    pub max_read_bytes: usize,
+    pub default_read_lines: usize,
+    pub max_read_lines: usize,
+    pub sensitive_path_patterns: Vec<String>,
+}
+impl Default for FsConfig {
+    fn default() -> Self {
+        Self {
+            read_trust: Trust::Auto,
+            write_trust: Trust::Decision,
+            edit_trust: Trust::Decision,
+            max_read_bytes: 262_144,
+            default_read_lines: 200,
+            max_read_lines: 2000,
+            sensitive_path_patterns: [
+                ".env",
+                ".env.*",
+                "*.pem",
+                "*.key",
+                "*.p12",
+                "id_rsa*",
+                "id_ed25519*",
+                "*credentials*",
+                "state.json",
+            ]
+            .map(String::from)
+            .into(),
+        }
+    }
+}
+impl FsConfig {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.max_read_bytes > 0,
+            "fs.max_read_bytes must be positive"
+        );
+        ensure!(
+            self.max_read_lines > 0,
+            "fs.max_read_lines must be positive"
+        );
+
+        Ok(())
     }
 }
 
@@ -214,6 +266,7 @@ impl Config {
         let mut c: Self = toml::from_str(&raw).map_err(|e: toml::de::Error| {
             anyhow::anyhow!("invalid config at byte {:?}", e.span().map(|s| s.start))
         })?;
+        c.fs.validate()?;
         override_secret("GATE_MCP_OWNER_PASSWORD", &mut c.server.owner_password)?;
         override_secret("GATE_MCP_TOKEN", &mut c.server.static_token)?;
         override_secret("GEMINI_API_KEY", &mut c.decision_api.api_key)?;
@@ -276,6 +329,38 @@ mod tests {
         assert_eq!(c.shell.trust, Trust::Decision);
         assert_eq!(c.server.port, 3000);
         assert!(toml::from_str::<Config>("[workspace]\nallow_outside=true").is_err());
+    }
+    #[test]
+    fn fs_defaults_match_example_and_allow_partial_overrides() {
+        let defaults: Config = toml::from_str("").unwrap();
+        let example: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        assert_eq!(defaults.fs, example.fs);
+        let custom: Config = toml::from_str(
+            "[fs]\nread_trust = 'ask'\nmax_read_bytes = 1024\nsensitive_path_patterns = ['private/*']",
+        )
+        .unwrap();
+        assert_eq!(
+            custom.fs,
+            FsConfig {
+                read_trust: Trust::Ask,
+                max_read_bytes: 1024,
+                sensitive_path_patterns: vec!["private/*".into()],
+                ..defaults.fs
+            }
+        );
+        assert!(toml::from_str::<Config>("[fs]\nmax_read_line = 100").is_err());
+    }
+    #[test]
+    fn fs_read_caps_must_be_positive() {
+        for fields in ["max_read_bytes = 0", "max_read_lines = 0"] {
+            let c: Config = toml::from_str(&format!("[fs]\n{fields}")).unwrap();
+            assert!(c.fs.validate().is_err(), "accepted {fields}");
+        }
+        let c: Config = toml::from_str(
+            "[fs]\nmax_read_bytes = 1\ndefault_read_lines = 200\nmax_read_lines = 1",
+        )
+        .unwrap();
+        assert!(c.fs.validate().is_ok());
     }
     #[test]
     fn contains_canonical_directories() {

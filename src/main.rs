@@ -1,5 +1,6 @@
 pub mod config;
 pub mod decision;
+pub mod fs_tools;
 pub mod gate;
 pub mod mcp_hub;
 pub mod mcp_server;

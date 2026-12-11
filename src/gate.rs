@@ -102,6 +102,19 @@ impl Gate {
         )
         .await
     }
+    pub async fn approve_fs(
+        &self,
+        cfg: &Config,
+        trust: Trust,
+        force_ask: Option<&'static str>,
+        tool: &str,
+        path: &str,
+        details: Value,
+    ) -> Result<()> {
+        self.approve(cfg, force_ask.map_or_else(|| trust_route(trust), Route::Ask),
+            json!({"tool":tool, "workspace":cfg.workspace.root.to_string_lossy(), "path":path, "details":details})).await
+    }
+
     pub async fn approve_tool(
         &self,
         cfg: &Config,
@@ -117,12 +130,12 @@ impl Gate {
         .await
     }
     async fn approve(&self, cfg: &Config, route: Route, detail: Value) -> Result<()> {
-        let request = detail.to_string();
         let reason = match route {
             Route::Pass => return Ok(()),
             Route::Ask(reason) => reason.into(),
             Route::Decide => {
-                match decision::evaluate(&self.client, &cfg.decision_api, &request).await {
+                match decision::evaluate(&self.client, &cfg.decision_api, &detail.to_string()).await
+                {
                     Ok((true, _)) => return Ok(()),
                     Ok((false, scores)) => scores,
                     Err(e) => format!("Decision unavailable: {e}"),
@@ -147,7 +160,7 @@ impl Gate {
                         stderr,
                         "\nApproval required: {}\n{}",
                         display(&reason),
-                        display(&request)
+                        terminal_request(detail)
                     )?;
                     write!(stderr, "Allow this request? [y/N] ")?;
                     stderr.flush()?;
@@ -164,6 +177,23 @@ impl Gate {
         );
         Ok(())
     }
+}
+fn terminal_request(mut detail: Value) -> String {
+    // Native file previews are multiline text, not terminal control sequences.
+    // Prefix even untrusted lines so they cannot impersonate the approval prompt.
+    let preview = detail
+        .get_mut("details")
+        .and_then(Value::as_object_mut)
+        .and_then(|fields| fields.remove("preview"));
+    let mut summary = display(&detail.to_string());
+    if let Some(Value::String(preview)) = preview {
+        summary.push_str("\nPreview:");
+        for line in preview.lines() {
+            summary.push_str("\n  | ");
+            summary.push_str(&display(line));
+        }
+    }
+    summary
 }
 fn display(value: &str) -> String {
     value
@@ -217,6 +247,15 @@ mod tests {
             Route::Ask(_)
         ));
     }
+    #[test]
+    fn preview_lines_are_visible_but_cannot_control_the_terminal() {
+        let prompt = terminal_request(
+            json!({"tool":"edit","details":{"preview":"Before:\n2: old\nAfter:\n2: \x1b"}}),
+        );
+        assert!(prompt.contains("\n  | 2: old\n  | After:"));
+        assert!(!prompt.contains('\x1b'));
+    }
+
     #[test]
     fn only_explicit_y_and_no_terminal_escapes() {
         for answer in ["", "\n", "yes", "n", "y x"] {

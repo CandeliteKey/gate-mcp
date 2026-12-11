@@ -1,6 +1,6 @@
 # gate-mcp
 
-A self-hosted MCP gateway for running shell commands and calling local stdio MCP servers. Authentication controls who may make requests; a separate approval policy controls what runs on the host.
+A self-hosted MCP gateway for reading and changing workspace files, running shell commands, and calling local stdio MCP servers. Authentication controls who may make requests; a separate approval policy controls what runs on the host.
 
 ## Local start
 
@@ -49,19 +49,36 @@ Use `tools/list` for the JSON schemas. `tools/call` accepts the following argume
 
 | Tool | Required | Optional |
 | --- | --- | --- |
+| `read` | `path`: string | `offset`: first line (one-based, default `1`); `limit`: line count (default `fs.default_read_lines`) |
+| `write` | `path`, `content`: strings | `createDirs`: boolean (default `true`); create missing parent directories |
+| `edit` | `path`, `oldText`, `newText`: strings | `replaceAll`: boolean (default `false`); replace every match instead of requiring exactly one |
 | `run_shell` | `command`: string | `shell`: configured interpreter name; `cwd`: directory; `env`: string-to-string object; `timeoutMs`: integer, 1–600000 |
 | `list_mcp_tools` | None | `server`: string. Omit for a summary without starting children; name one to list its tools under its trust policy. |
 | `call_mcp` | `server`, `tool`: strings | `arguments`: object (defaults to `{}`) |
 
-Set `shell.trust` and each upstream's `trust` independently:
+Set `fs.read_trust`, `fs.write_trust`, `fs.edit_trust`, `shell.trust`, and each upstream's `trust` independently:
 
 - `ask` requires a local prompt for every execution. Both stdin and stderr must be terminals; only `y` (case-insensitive) approves. Without a TTY the request is denied.
 - `decision` asks the optional Gemini Decision API to assess destruction, data disclosure and workspace escape. All scores must meet the configured risk and confidence thresholds to pass; redacted, risky or unavailable decisions go to the local prompt.
-- `auto` passes without a decision or prompt, subject to the shell overrides below. Never use automatic trust for unreviewed code or upstreams: even a build or test can execute arbitrary project code.
+- `auto` passes without a decision or prompt, except when a sensitive file path or shell override forces a prompt. Never use automatic trust for unreviewed code or upstreams: even a build or test can execute arbitrary project code.
 
 For shell commands, case-insensitive `force_ask_patterns` substrings, nonempty `env` overrides, and complex syntax (such as pipes, quoting or `..`) **always ask**, even under `auto`. Otherwise `ask` still prompts. Under `decision`, simple commands matching a whole-word `allow_prefixes` entry (e.g. `git status`) with no extra option-like arguments can skip the cloud check. A static prefix is not a guarantee about program behavior.
 
 Cloud decisions are independent of connecting a Web Gemini client. To opt in, set `[decision_api] enabled = true`, supply `GEMINI_API_KEY` in the process environment, and choose `decision` for the operations to assess. Request details, including workspace paths, commands or tool arguments, may then be sent to Google and incur usage charges. Secret redaction is best effort; keep decisions disabled for data that must stay local.
+
+## Native file tools
+
+Paths resolve against `workspace.root`, not the gateway’s current directory. A target outside the root is rejected unless `workspace.allow_outside_workspace` is `true`. For a `write` to a missing target, the path must not contain a `..` component.
+
+- **`read`** returns `path`, `total_lines`, `offset`, `returned_lines`, `truncated`, and `content`. `offset` must be at least 1. The requested `limit` is clamped to `1..=max_read_lines`. The byte cap applies to **returned content**, not the size of the file; even a single line may be cut short at a UTF-8 character boundary. `truncated` is true if more lines remain or the content reaches the byte cap. Invalid UTF-8 or a NUL byte in the first 8 KiB is an error.
+- **`write`** creates a file or replaces its entire content. Set `createDirs` to `false` to require existing parent directories. The result includes `path`, `created`, `bytes_written`, and `lines_written`.
+- **`edit`** replaces a nonempty literal `oldText` with `newText`. Matching handles both LF and CRLF line endings. No match is an error; multiple matches are an error unless `replaceAll` is `true`. These errors are reported before an approval prompt. A successful edit returns `path`, `replacements`, and `bytes_written`.
+
+The optional `[fs]` table in [config.example.toml](config.example.toml) shows all defaults. Reads use `read_trust = "auto"`; writes and edits use `write_trust = "decision"` and `edit_trust = "decision"`. With the example’s cloud decisions disabled, those mutations require terminal approval. `max_read_bytes` defaults to 262144 (256 KiB), `default_read_lines` to 200, and `max_read_lines` to 2000. Both caps must be positive. The default line count is clamped just like an explicit `limit`.
+
+`sensitive_path_patterns` matches both the filename and the workspace-relative path using `*` as a wildcard. Matching is case-insensitive on Windows. The default patterns are `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `id_rsa*`, `id_ed25519*`, `*credentials*`, and `state.json`. A match on **any** native file operation forces a local terminal prompt marked `[SENSITIVE PATH]`, even under `auto` or `decision`. No cloud decision is requested for that operation; without a terminal it is denied. The list checks names, not contents. Add private project files (for example, a `config.toml` containing a token) to the patterns or keep them outside the workspace. An approved read still returns the requested content to the client.
+
+For writes, the terminal prompt or cloud decision request includes a compact preview of the proposed content. For edits, it includes line-numbered before/after excerpts. Previews are bounded to about 4 KiB, so they may omit changes. Use `ask` instead of `decision` if previews must not be sent to the decision service.
 
 ## Shell and upstream processes
 

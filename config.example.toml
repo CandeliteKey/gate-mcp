@@ -8,6 +8,17 @@ port = 3000
 root = "." # Relative to this file; choose an existing, reviewed workspace.
 allow_outside_workspace = false
 
+# Native file tools. These are also the defaults when [fs] is omitted.
+[fs]
+read_trust = "auto"
+write_trust = "decision"
+edit_trust = "decision"
+max_read_bytes = 262144 # Maximum UTF-8 content bytes returned per read.
+default_read_lines = 200
+max_read_lines = 2000
+# Matches on filename or workspace-relative path always require terminal approval.
+sensitive_path_patterns = [".env", ".env.*", "*.pem", "*.key", "*.p12", "id_rsa*", "id_ed25519*", "*credentials*", "state.json"]
+
 [shell]
 trust = "ask"
 # Use the host interpreter, or pin one program and its matching args:
