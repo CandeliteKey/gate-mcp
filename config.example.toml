@@ -1,0 +1,32 @@
+# Local-only example. Supply GATE_MCP_TOKEN or GATE_MCP_OWNER_PASSWORD
+# in the gateway process environment; never put credentials in this file.
+[server]
+host = "127.0.0.1"
+port = 3000
+
+[workspace]
+root = "." # Relative to this file; choose an existing, reviewed workspace.
+allow_outside_workspace = false
+
+[shell]
+trust = "ask"
+# Use the host interpreter, or pin one program and its matching args:
+# program = "pwsh"
+# args = ["-NoProfile", "-NonInteractive", "-Command"]
+# program = "bash"
+# args = ["-c"]
+
+[decision_api]
+enabled = false
+
+[tunnel]
+provider = "none"
+
+# No upstreams by default. To opt in, install and review a stdio MCP
+# executable first. Replace the example command with its actual path.
+# [mcp_servers.catalog]
+# command = "reviewed-catalog-server"
+# args = []
+# trust = "ask"
+# [mcp_servers.catalog.env]
+# CATALOG_TOKEN = "${CATALOG_READ_TOKEN}"
