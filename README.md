@@ -25,7 +25,7 @@ GATE_MCP_TOKEN=$(openssl rand -hex 32) && export GATE_MCP_TOKEN &&
   cargo run --release --locked -- --config config.example.toml
 ```
 
-Alternatively, supply a strong `GATE_MCP_OWNER_PASSWORD` through your secret manager and run the same Cargo command without setting a static token. The owner password is for browser OAuth approval, **not** a bearer token. If no separate owner password is set, the static token doubles as the OAuth password. A token-capable local MCP client can instead send `Authorization: Bearer <token>` on each request. Keep credentials out of URLs, shell history, and the repository.
+Alternatively, supply a strong `GATE_MCP_OWNER_PASSWORD` through your secret manager and run the same Cargo command without setting a static token. The owner password is for browser OAuth approval, **not** a bearer token. If no separate owner password is set, the static token doubles as the OAuth password. A token-capable local MCP client can instead send `Authorization: Bearer <token>` on each request. If a `.env` file exists in the same directory as the config file, `gate-mcp` automatically loads `GATE_MCP_OWNER_PASSWORD`, `GATE_MCP_TOKEN`, `GEMINI_API_KEY`, and `${NAME}` upstream variables from it without mutating the process environment (shell environment variables still take precedence, and `.env` values are not inherited by `run_shell` children). Keep credentials out of URLs, shell history, and the repository.
 
 On startup the gateway prints `MCP endpoint: http://127.0.0.1:3000/mcp` and stays running. Leave that terminal open for approval prompts; press Ctrl+C to stop it. For a persistent configuration, copy `config.example.toml` to `config.toml` and run `cargo run --release --locked`.
 
@@ -60,7 +60,7 @@ Use `tools/list` for the JSON schemas. `tools/call` accepts the following argume
 
 Set `fs.read_trust`, `fs.write_trust`, `fs.edit_trust`, `shell.trust`, and each upstream's `trust` independently:
 
-- `ask` requires a local prompt for every execution. Both stdin and stderr must be terminals; only `y` (case-insensitive) approves. Without a TTY the request is denied.
+- `ask` requires a local prompt for every execution. Both stdin and stderr must be terminals; only `y` (case-insensitive) approves. Without a TTY the request is denied. By default, manual prompts ring the terminal bell (ASCII BEL); set `[approval] bell = false` to disable it.
 - `decision` asks the optional Gemini Decision API to assess destruction, data disclosure and workspace escape. All scores must meet the configured risk and confidence thresholds to pass; redacted, risky or unavailable decisions go to the local prompt.
 - `auto` passes without a decision or prompt, except when a sensitive file path or shell override forces a prompt. Never use automatic trust for unreviewed code or upstreams: even a build or test can execute arbitrary project code.
 
