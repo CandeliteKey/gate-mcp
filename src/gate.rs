@@ -147,6 +147,7 @@ impl Gate {
             io::stdin().is_terminal() && io::stderr().is_terminal(),
             "manual approval requires a local terminal; denied"
         );
+        let bell = cfg.approval.bell;
         let (tx, rx) = oneshot::channel();
         // Keep the lock with the reader even if the HTTP request is cancelled.
         // A detached reader does not hold Tokio's runtime open during shutdown.
@@ -156,7 +157,7 @@ impl Gate {
                 let _guard = lock;
                 let result = (|| -> Result<bool> {
                     let mut stderr = io::stderr().lock();
-                    prompt(&mut stderr, &reason, detail)?;
+                    prompt(&mut stderr, &reason, detail, bell)?;
                     drop(stderr);
                     Ok(answer(io::stdin().lock())?)
                 })();
@@ -169,14 +170,15 @@ impl Gate {
         Ok(())
     }
 }
-fn prompt(output: &mut impl Write, reason: &str, detail: Value) -> io::Result<()> {
+fn prompt(output: &mut impl Write, reason: &str, detail: Value, bell: bool) -> io::Result<()> {
     let hint = if detail.get("details").is_some() {
         " (press Enter)"
     } else {
         ""
     };
+    let bell_prefix = if bell { "\x07" } else { "" };
     let prompt = format!(
-        "\nApproval required: {}\n{}\nAllow this request? [y/N]{hint} ",
+        "{bell_prefix}\nApproval required: {}\n{}\nAllow this request? [y/N]{hint} ",
         display(reason),
         terminal_request(detail)
     );
@@ -287,7 +289,7 @@ mod tests {
         let detail =
             json!({"tool":"write","details":{"preview": "🙂漢字\u{202e}".repeat(120).repeat(20)}});
         let mut output = Vec::new();
-        prompt(&mut output, "manual approval configured", detail).unwrap();
+        prompt(&mut output, "manual approval configured", detail, true).unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.is_ascii());
         assert!(output.len() < 500);
@@ -305,5 +307,32 @@ mod tests {
         }
         assert!(affirmative("Y\r\n"));
         assert!(!display("\x1b[2J\u{202e}").contains('\x1b'));
+    }
+
+    #[test]
+    fn prompt_respects_terminal_bell_setting() {
+        let mut ringing = Vec::new();
+        prompt(
+            &mut ringing,
+            "manual approval configured",
+            json!({"tool":"run_shell","command":"echo \x07hi"}),
+            true,
+        )
+        .unwrap();
+        let ringing = String::from_utf8(ringing).unwrap();
+        assert!(ringing.starts_with('\x07'));
+        assert_eq!(ringing.matches('\x07').count(), 1);
+
+        let mut silent = Vec::new();
+        prompt(
+            &mut silent,
+            "manual approval configured",
+            json!({"tool":"run_shell","command":"echo \x07hi"}),
+            false,
+        )
+        .unwrap();
+        let silent = String::from_utf8(silent).unwrap();
+        assert!(!silent.contains('\x07'));
+        assert!(silent.starts_with("\nApproval required:"));
     }
 }
