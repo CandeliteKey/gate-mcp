@@ -19,11 +19,23 @@ pub enum Trust {
 pub struct Config {
     pub server: Server,
     pub workspace: Workspace,
+    pub approval: ApprovalConfig,
     pub fs: FsConfig,
     pub shell: ShellConfig,
     pub decision_api: DecisionConfig,
     pub mcp_servers: BTreeMap<String, Upstream>,
     pub tunnel: Tunnel,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApprovalConfig {
+    pub bell: bool,
+}
+impl Default for ApprovalConfig {
+    fn default() -> Self {
+        Self { bell: true }
+    }
 }
 
 #[derive(Deserialize)]
@@ -247,11 +259,102 @@ fn expand(mut input: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<St
     output.push_str(input);
     Ok(output)
 }
-fn override_secret(name: &str, target: &mut Option<String>) -> Result<()> {
+fn parse_dotenv(raw: &str) -> Result<BTreeMap<String, String>> {
+    let mut vars = BTreeMap::new();
+    for (idx, line) in raw
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw)
+        .lines()
+        .enumerate()
+    {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let (key, val) = body
+            .split_once('=')
+            .with_context(|| format!("invalid .env entry on line {line_no}"))?;
+        let key = key.trim();
+        ensure!(
+            key.bytes()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+                && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+            "invalid .env variable name on line {line_no}"
+        );
+        let val = val.trim();
+        let parsed = if let Some(inner) = val.strip_prefix('\'') {
+            let Some(end) = inner.strip_suffix('\'') else {
+                bail!("unterminated single-quoted .env value on line {line_no}");
+            };
+            end.to_string()
+        } else if let Some(inner) = val.strip_prefix('"') {
+            let Some(end) = inner.strip_suffix('"') else {
+                bail!("unterminated double-quoted .env value on line {line_no}");
+            };
+            let mut out = String::with_capacity(end.len());
+            let mut chars = end.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    match chars.next() {
+                        Some('n') => out.push('\n'),
+                        Some('r') => out.push('\r'),
+                        Some('t') => out.push('\t'),
+                        Some('"') => out.push('"'),
+                        Some('\\') => out.push('\\'),
+                        Some(other) => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                        None => out.push('\\'),
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        } else {
+            let mut end = val.len();
+            let bytes = val.as_bytes();
+            for i in 0..bytes.len() {
+                if bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+                    end = i;
+                    break;
+                }
+            }
+            val[..end].trim_end().to_string()
+        };
+        vars.insert(key.to_string(), parsed);
+    }
+    Ok(vars)
+}
+fn load_dotenv(path: &Path) -> Result<BTreeMap<String, String>> {
+    match fs::read_to_string(path) {
+        Ok(raw) => parse_dotenv(&raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+fn lookup_env(name: &str, dotenv: &BTreeMap<String, String>) -> Result<Option<String>> {
     match env::var(name) {
-        Ok(val) => *target = Some(val),
-        Err(env::VarError::NotPresent) => (),
+        Ok(val) => Ok(Some(val)),
+        Err(env::VarError::NotPresent) => Ok(dotenv.get(name).cloned()),
         Err(_) => bail!("{name} is not Unicode"),
+    }
+}
+fn override_secret(
+    name: &str,
+    target: &mut Option<String>,
+    dotenv: &BTreeMap<String, String>,
+) -> Result<()> {
+    if let Some(val) = lookup_env(name, dotenv)? {
+        *target = Some(val);
     }
     if let Some(s) = target {
         ensure!(!s.trim().is_empty(), "empty credential ({name})");
@@ -267,12 +370,19 @@ impl Config {
             anyhow::anyhow!("invalid config at byte {:?}", e.span().map(|s| s.start))
         })?;
         c.fs.validate()?;
-        override_secret("GATE_MCP_OWNER_PASSWORD", &mut c.server.owner_password)?;
-        override_secret("GATE_MCP_TOKEN", &mut c.server.static_token)?;
-        override_secret("GEMINI_API_KEY", &mut c.decision_api.api_key)?;
-        c.workspace.root = path
+        let config_dir = path
             .parent()
-            .unwrap_or(Path::new("."))
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let dotenv = load_dotenv(&config_dir.join(".env"))?;
+        override_secret(
+            "GATE_MCP_OWNER_PASSWORD",
+            &mut c.server.owner_password,
+            &dotenv,
+        )?;
+        override_secret("GATE_MCP_TOKEN", &mut c.server.static_token, &dotenv)?;
+        override_secret("GEMINI_API_KEY", &mut c.decision_api.api_key, &dotenv)?;
+        c.workspace.root = config_dir
             .join(&c.workspace.root)
             .canonicalize()
             .context("resolving workspace root")?;
@@ -298,7 +408,7 @@ impl Config {
         for server in c.mcp_servers.values_mut() {
             ensure!(!server.command.trim().is_empty(), "empty upstream command");
             for value in server.env.values_mut() {
-                *value = expand(value, |n| env::var(n).ok())?;
+                *value = expand(value, |n| env::var(n).ok().or_else(|| dotenv.get(n).cloned()))?;
             }
         }
         Ok(c)
@@ -328,6 +438,10 @@ mod tests {
         let c: Config = toml::from_str("").unwrap();
         assert_eq!(c.shell.trust, Trust::Decision);
         assert_eq!(c.server.port, 3000);
+        assert!(c.approval.bell);
+        let quiet: Config = toml::from_str("[approval]\nbell = false").unwrap();
+        assert!(!quiet.approval.bell);
+        assert!(toml::from_str::<Config>("[approval]\nsound = true").is_err());
         assert!(toml::from_str::<Config>("[workspace]\nallow_outside=true").is_err());
     }
     #[test]
@@ -372,5 +486,45 @@ mod tests {
         assert_eq!(w.cwd(Some(Path::new("src/.."))).unwrap(), root);
         assert!(w.cwd(Some(Path::new(".."))).is_err());
         assert!(w.cwd(Some(Path::new("Cargo.toml"))).is_err());
+    }
+    #[test]
+    fn parses_dotenv_and_redacts_syntax_errors() {
+        let vars = parse_dotenv(
+            "\u{feff}# comment\r\n\
+             GATE_MCP_TOKEN=abc#notacomment # trailing comment\r\n\
+             export GEMINI_API_KEY=\"line1\\n\\\"quoted\\\"\"\r\n\
+             SINGLE='keep # and \\n literal'\r\n",
+        )
+        .unwrap();
+        assert_eq!(vars.get("GATE_MCP_TOKEN").unwrap(), "abc#notacomment");
+        assert_eq!(vars.get("GEMINI_API_KEY").unwrap(), "line1\n\"quoted\"");
+        assert_eq!(vars.get("SINGLE").unwrap(), "keep # and \\n literal");
+        let err = parse_dotenv("BAD_LINE_SECRET_VALUE").unwrap_err().to_string();
+        assert!(err.contains("line 1"));
+        assert!(!err.contains("SECRET_VALUE"));
+        assert!(parse_dotenv("1INVALID=value").is_err());
+        assert!(parse_dotenv("UNTERM=\"missing").is_err());
+    }
+    #[test]
+    fn loads_dotenv_alongside_config_without_mutating_process_env() {
+        let dir = env::temp_dir().join(format!("gate-mcp-dotenv-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(".env"),
+            "GATE_MCP_TEST_DOTENV_SECRET=from-dotenv\nGATE_MCP_OWNER_PASSWORD=dotenv-pass\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("config.toml"),
+            "[mcp_servers.demo]\ncommand = \"demo\"\ntrust = \"ask\"\n[mcp_servers.demo.env]\nAPI_KEY = \"${GATE_MCP_TEST_DOTENV_SECRET}\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&dir.join("config.toml")).unwrap();
+        assert_eq!(
+            cfg.mcp_servers["demo"].env.get("API_KEY").unwrap(),
+            "from-dotenv"
+        );
+        assert!(env::var("GATE_MCP_TEST_DOTENV_SECRET").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

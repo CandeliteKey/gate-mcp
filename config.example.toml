@@ -8,6 +8,9 @@ port = 3000
 root = "." # Relative to this file; choose an existing, reviewed workspace.
 allow_outside_workspace = false
 
+[approval]
+bell = true # Ring the terminal bell (ASCII BEL) when manual approval is required.
+
 # Native file tools. These are also the defaults when [fs] is omitted.
 [fs]
 read_trust = "auto"
