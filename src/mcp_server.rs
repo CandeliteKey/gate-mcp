@@ -806,6 +806,7 @@ mod tests {
                 trust: Trust::Ask,
                 command: "must-not-be-started".into(),
                 args: vec![],
+                timeout_ms: None,
                 env: BTreeMap::new(),
             },
         );

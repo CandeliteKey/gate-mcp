@@ -42,5 +42,6 @@ provider = "none"
 # command = "reviewed-catalog-server"
 # args = []
 # trust = "ask"
+# timeout_ms = 30000 # Optional per-server request timeout in ms (default 30000; includes queueing and startup).
 # [mcp_servers.catalog.env]
 # CATALOG_TOKEN = "${CATALOG_READ_TOKEN}"

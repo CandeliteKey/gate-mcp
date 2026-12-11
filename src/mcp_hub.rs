@@ -103,7 +103,11 @@ impl Hub {
     }
     async fn run(&self, server: &str, op: Op) -> Result<Value> {
         let slot = self.slots.get(server).context("unknown MCP server")?;
-        timeout(self.budget, async {
+        let budget = self.cfg.mcp_servers[server]
+            .timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or(self.budget);
+        timeout(budget, async {
             let _serial = slot.serial.lock().await;
             let (reply, result) = oneshot::channel();
             {
@@ -118,7 +122,7 @@ impl Hub {
                         slot.lifetime.clone(),
                         rx,
                         count.clone(),
-                        self.budget,
+                        budget,
                     ));
                     *active = Some(Worker { tx, count, task });
                 }
@@ -230,7 +234,7 @@ async fn serve(
                         ensure!(wire.sideband(&msg, &count).await?, "unsolicited MCP response");
                         Ok::<_, anyhow::Error>(())
                     };
-                    if !matches!(timeout(budget, idle).await, Ok(Ok(()))) { return; }
+                    if !matches!(timeout(BUDGET, idle).await, Ok(Ok(()))) { return; }
                 }
             }
         };
@@ -528,6 +532,9 @@ fn main() {
             assert!(line.contains("tools/call"));
             if line.contains(r#""name":"hang""#) {
                 event("hang"); thread::sleep(Duration::from_secs(60));
+            } else if line.contains(r#""name":"slow""#) {
+                thread::sleep(Duration::from_millis(300));
+                reply(id, r#"{"content":[{"type":"text","text":"slow-ok"}],"isError":false}"#);
             } else if line.contains(r#""name":"bad-id""#) {
                 reply("99999", r#"{"content":[]}"#);
             } else if line.contains(r#""name":"oversize""#) {
@@ -580,6 +587,7 @@ fn main() {
                     command: exe.to_str().unwrap().into(),
                     args: vec![],
                     trust: Trust::Ask,
+                    timeout_ms: None,
                     env: [("MOCK_ENV".into(), "configured".into())].into(),
                 },
             );
@@ -693,5 +701,38 @@ fn main() {
         assert_eq!(f.events().lines().filter(|s| *s == "hang").count(), 2);
         hub.shutdown().await;
         f.exited().await;
+    }
+
+    #[tokio::test]
+    async fn per_server_timeout_override_outlives_default_budget() {
+        let (f, default_hub) = Fixture::new().await;
+        let exe = f.0.join(format!("mock{}", std::env::consts::EXE_SUFFIX));
+        let mut cfg = Config::default();
+        cfg.workspace.root = f.0.clone();
+        cfg.mcp_servers.insert(
+            "slow_srv".into(),
+            Upstream {
+                command: exe.to_str().unwrap().into(),
+                args: vec![],
+                trust: Trust::Ask,
+                timeout_ms: Some(5000),
+                env: [("MOCK_ENV".into(), "configured".into())].into(),
+            },
+        );
+        let mut slow_hub = Hub::new(Arc::new(cfg));
+        slow_hub.list("slow_srv").await.unwrap();
+        slow_hub.budget = Duration::from_millis(120);
+        let ok = slow_hub.call("slow_srv", "slow", json!({})).await.unwrap();
+        assert_eq!(ok["content"][0]["text"], "slow-ok");
+        slow_hub.shutdown().await;
+        f.exited().await;
+
+        let mut default_hub = default_hub;
+        default_hub.list("mock").await.unwrap();
+        default_hub.budget = Duration::from_millis(120);
+        let err = default_hub.call("mock", "slow", json!({})).await.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        f.exited().await;
+        default_hub.shutdown().await;
     }
 }

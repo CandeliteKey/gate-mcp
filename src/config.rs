@@ -221,6 +221,8 @@ pub struct Upstream {
     pub args: Vec<String>,
     pub trust: Trust,
     #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
 #[derive(Default, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -407,6 +409,10 @@ impl Config {
         );
         for server in c.mcp_servers.values_mut() {
             ensure!(!server.command.trim().is_empty(), "empty upstream command");
+            ensure!(
+                server.timeout_ms.is_none_or(|ms| ms > 0),
+                "upstream timeout_ms must be positive"
+            );
             for value in server.env.values_mut() {
                 *value = expand(value, |n| env::var(n).ok().or_else(|| dotenv.get(n).cloned()))?;
             }
@@ -525,6 +531,31 @@ mod tests {
             "from-dotenv"
         );
         assert!(env::var("GATE_MCP_TEST_DOTENV_SECRET").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn upstream_timeout_ms_override_and_zero_rejection() {
+        let dir = env::temp_dir().join(format!("gate-mcp-timeout-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("ok.toml"),
+            "[mcp_servers.a]\ncommand = \"a\"\ntrust = \"ask\"\n\
+             [mcp_servers.b]\ncommand = \"b\"\ntrust = \"decision\"\ntimeout_ms = 360000\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&dir.join("ok.toml")).unwrap();
+        assert_eq!(cfg.mcp_servers["a"].timeout_ms, None);
+        assert_eq!(cfg.mcp_servers["b"].timeout_ms, Some(360_000));
+        fs::write(
+            dir.join("zero.toml"),
+            "[mcp_servers.bad]\ncommand = \"bad\"\ntrust = \"ask\"\ntimeout_ms = 0\n",
+        )
+        .unwrap();
+        let err = Config::load(&dir.join("zero.toml"))
+            .err()
+            .expect("zero timeout_ms must fail")
+            .to_string();
+        assert!(err.contains("timeout_ms"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
