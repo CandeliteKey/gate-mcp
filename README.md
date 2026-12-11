@@ -1,5 +1,7 @@
 # gate-mcp
 
+English | [日本語](README.ja.md)
+
 A self-hosted MCP gateway for reading and changing workspace files, running shell commands, and calling local stdio MCP servers. Authentication controls who may make requests; a separate approval policy controls what runs on the host.
 
 ## Local start

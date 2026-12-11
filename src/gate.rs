@@ -156,18 +156,9 @@ impl Gate {
                 let _guard = lock;
                 let result = (|| -> Result<bool> {
                     let mut stderr = io::stderr().lock();
-                    writeln!(
-                        stderr,
-                        "\nApproval required: {}\n{}",
-                        display(&reason),
-                        terminal_request(detail)
-                    )?;
-                    write!(stderr, "Allow this request? [y/N] ")?;
-                    stderr.flush()?;
+                    prompt(&mut stderr, &reason, detail)?;
                     drop(stderr);
-                    let mut line = String::new();
-                    io::stdin().read_line(&mut line)?;
-                    Ok(affirmative(&line))
+                    Ok(answer(io::stdin().lock())?)
                 })();
                 let _ = tx.send(result);
             })?;
@@ -178,6 +169,27 @@ impl Gate {
         Ok(())
     }
 }
+fn prompt(output: &mut impl Write, reason: &str, detail: Value) -> io::Result<()> {
+    let hint = if detail.get("details").is_some() {
+        " (press Enter)"
+    } else {
+        ""
+    };
+    let prompt = format!(
+        "\nApproval required: {}\n{}\nAllow this request? [y/N]{hint} ",
+        display(reason),
+        terminal_request(detail)
+    );
+    output.write_all(prompt.as_bytes())?;
+    output.flush()
+}
+
+fn answer(mut input: impl io::BufRead) -> io::Result<bool> {
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    Ok(affirmative(&line))
+}
+
 fn terminal_request(mut detail: Value) -> String {
     // Native file previews are multiline text, not terminal control sequences.
     // Prefix even untrusted lines so they cannot impersonate the approval prompt.
@@ -188,9 +200,23 @@ fn terminal_request(mut detail: Value) -> String {
     let mut summary = display(&detail.to_string());
     if let Some(Value::String(preview)) = preview {
         summary.push_str("\nPreview:");
-        for line in preview.lines() {
+        // Bound the rendered output, not just the input: one Unicode scalar
+        // can expand to ten ASCII bytes when escaped for the terminal.
+        const MAX_RENDERED_LINE: usize = 160;
+        const MAX_PREVIEW_LINES: usize = 20;
+        for (index, line) in preview.lines().enumerate() {
+            if index == MAX_PREVIEW_LINES {
+                summary.push_str("\n  | ... (more preview lines omitted)");
+                break;
+            }
             summary.push_str("\n  | ");
-            summary.push_str(&display(line));
+            let escaped = display(line);
+            if escaped.len() > MAX_RENDERED_LINE {
+                summary.push_str(&escaped[..MAX_RENDERED_LINE]);
+                summary.push_str("...");
+            } else {
+                summary.push_str(&escaped);
+            }
         }
     }
     summary
@@ -254,6 +280,22 @@ mod tests {
         );
         assert!(prompt.contains("\n  | 2: old\n  | After:"));
         assert!(!prompt.contains('\x1b'));
+    }
+
+    #[test]
+    fn large_unicode_preview_leaves_the_prompt_visible_and_accepts_crlf() {
+        let detail =
+            json!({"tool":"write","details":{"preview": "🙂漢字\u{202e}".repeat(120).repeat(20)}});
+        let mut output = Vec::new();
+        prompt(&mut output, "manual approval configured", detail).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.is_ascii());
+        assert!(output.len() < 500);
+        assert!(output.ends_with("Allow this request? [y/N] (press Enter) "));
+        assert!(answer(&b"y\r\n"[..]).unwrap());
+        assert!(!answer(&b"n\r\n"[..]).unwrap());
+        assert!(!answer(&b"\r\n"[..]).unwrap());
+        assert!(!answer(&b""[..]).unwrap());
     }
 
     #[test]
