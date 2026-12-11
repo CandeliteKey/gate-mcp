@@ -46,15 +46,22 @@ fn shell_route(cfg: &ShellConfig, command: &str, env_overrides: bool) -> Route {
     if env_overrides {
         return Route::Ask("request overrides the shell environment");
     }
-    // Do not parse shell languages. Compound commands, expansions, paths and
-    // quoting cannot safely inherit a simple command's static approval.
-    if command.trim().is_empty()
-        || !command
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b" -_.".contains(&b))
-        || command.contains("..")
-    {
+    if command.trim().is_empty() {
         return Route::Ask("complex or ambiguous shell syntax");
+    }
+    // Do not parse shell languages. Compound commands, expansions, paths and
+    // quoting cannot safely inherit a simple command's static approval, but
+    // they can still be evaluated by the decision API under Trust::Decision.
+    let complex = !command
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" -_.".contains(&b))
+        || command.contains("..");
+    if complex {
+        return match cfg.trust {
+            Trust::Decision => Route::Decide,
+            Trust::Auto => Route::Ask("complex or ambiguous shell syntax"),
+            Trust::Ask => trust_route(Trust::Ask),
+        };
     }
     if cfg.trust == Trust::Ask {
         return trust_route(Trust::Ask);
@@ -246,20 +253,30 @@ mod tests {
         let mut cfg = ShellConfig::default();
         for trust in [Trust::Auto, Trust::Decision, Trust::Ask] {
             cfg.trust = trust;
-            for text in [
-                "git status && echo second",
-                "git PUSH origin",
-                "git   push origin",
-                "git reset  --hard",
-                "rg ../secret",
-                "git log\nwhoami",
-            ] {
+            for text in ["", "   ", "git PUSH origin", "git   push origin", "git reset  --hard"] {
                 assert!(matches!(shell_route(&cfg, text, false), Route::Ask(_)));
             }
             assert!(matches!(
                 shell_route(&cfg, "git status", true),
                 Route::Ask(_)
             ));
+        }
+        let complex = [
+            "git status && echo second",
+            "rg ../secret",
+            "git log\nwhoami",
+            "git diff main..HEAD",
+            "git commit -m \"msg\"",
+        ];
+        for trust in [Trust::Auto, Trust::Ask] {
+            cfg.trust = trust;
+            for text in complex {
+                assert!(matches!(shell_route(&cfg, text, false), Route::Ask(_)));
+            }
+        }
+        cfg.trust = Trust::Decision;
+        for text in complex {
+            assert_eq!(shell_route(&cfg, text, false), Route::Decide);
         }
     }
     #[test]

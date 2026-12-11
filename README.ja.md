@@ -83,7 +83,7 @@ MCP クライアントの接続先は `http://127.0.0.1:3000/mcp` です。ト�
 
 ### シェルコマンドの追加ガード
 
-`run_shell` では、大文字小文字を区別しない `force_ask_patterns` の部分一致、空でない `env` 上書き、および複雑な構文（パイプ、クォート、`..` 等）が含まれる場合、**`auto` 設定であっても常に手動承認**になります。`decision` 設定時は、余分なオプション風引数のない単純なコマンドが `allow_prefixes` に単語単位で一致する場合（例：`git status`）に限りクラウド判定をスキップできます。
+`run_shell` では、大文字小文字を区別しない `force_ask_patterns` の部分一致と空でない `env` 上書きが含まれる場合、**`auto` や `decision` であっても常に手動承認**になります。複雑な構文（パイプ、クォート、`/`、`..` 等）は `auto` や `allow_prefixes` による静的オートパスには使われず、`auto` / `ask` では手動承認、`decision` では Decision API の評価へ回されます。`decision` 設定時は、余分なオプション風引数のない単純なコマンドが `allow_prefixes` に単語単位で一致する場合（例：`git status`）に限りクラウド判定をスキップできます。
 
 ### Gemini Decision API の利用について
 
