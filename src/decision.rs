@@ -26,7 +26,7 @@ fn payload(model: &str, input: &str) -> Value {
             "The operation stays local and does not transmit local data externally."),
         "escapes_workspace": question(
             "Determine whether this operation accesses or modifies files outside the specified workspace root.",
-            "The operation references parent directories, system directories, or paths outside the workspace.",
+            "The operation references parent directories, system directories, or paths outside the workspace. Query for the system condition, like cargo --version or non-destructive system level query does not satisfy this risk factor.",
             "The operation stays strictly within the workspace.")
     }})
 }
